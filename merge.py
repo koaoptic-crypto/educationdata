@@ -67,7 +67,7 @@ def list_sheets(file) -> list[str]:
 def read_xlsx(file, sheet_name: str | int = 0, header_row: int = 0) -> pd.DataFrame:
     """.xlsx 파일을 읽어 DataFrame으로 반환한다.
 
-    모든 값을 문자열로 읽어 면허번호/연락처 앞자리 0 손실을 막는다.
+    모든 값을 문자열로 읽어 연락처 앞자리 0 손실이나 숫자 변환 오류를 막는다.
     """
     file.seek(0)
     df = pd.read_excel(
@@ -110,23 +110,23 @@ def apply_mapping(df: pd.DataFrame, mapping: dict[str, str]) -> pd.DataFrame:
             out[target] = df[source]
         else:
             out[target] = pd.Series(pd.NA, index=df.index, dtype="object")
+    out[KEY_COLUMN] = normalize_key(out[KEY_COLUMN])
     return out
 
 
 def normalize_key(series: pd.Series) -> pd.Series:
-    """면허번호 비교용 정규화: 공백·하이픈 제거, 엑셀 숫자 변환으로 생긴 '.0' 제거."""
+    """면허번호 정리: 공백·하이픈 제거, 엑셀 숫자 변환으로 생긴 '.0' 제거,
+    숫자로만 된 면허번호의 앞자리 0 제거 (예: '01234' → '1234')."""
     s = series.astype("string").str.strip()
     s = s.str.replace(r"[\s\-]", "", regex=True)
     s = s.str.replace(r"\.0$", "", regex=True)
-    return s.replace("", pd.NA)
-
-
-def match_key(series: pd.Series) -> pd.Series:
-    """병합 비교용 키: 숫자로만 된 면허번호는 앞자리 0을 제거한다."""
-    s = normalize_key(series)
+    s = s.replace("", pd.NA)
     digits = s.str.fullmatch(r"\d+").fillna(False).astype(bool)
-    s = s.where(~digits, s.str.lstrip("0").replace("", "0"))
-    return s
+    return s.where(~digits, s.str.lstrip("0").replace("", "0"))
+
+
+# 병합 비교용 키도 같은 규칙을 쓴다
+match_key = normalize_key
 
 
 def merge_frames(
@@ -151,7 +151,6 @@ def merge_frames(
     b = df2.copy()
     a[KEY_COLUMN] = normalize_key(a[KEY_COLUMN])
     b[KEY_COLUMN] = normalize_key(b[KEY_COLUMN])
-    # 한쪽 파일에서 면허번호가 숫자로 저장돼 앞자리 0이 빠진 경우도 같은 사람으로 본다
     a[match] = match_key(a[KEY_COLUMN])
     b[match] = match_key(b[KEY_COLUMN])
 
@@ -203,7 +202,7 @@ def to_excel_bytes(df: pd.DataFrame, sheet_name: str = "통합") -> bytes:
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         out.to_excel(writer, index=False, sheet_name=sheet_name)
         ws = writer.sheets[sheet_name]
-        # 면허번호·연락처는 텍스트 서식으로 (앞자리 0 보존)
+        # 면허번호·연락처는 텍스트 서식으로 (연락처 앞자리 0 보존, 긴 번호 지수표기 방지)
         for col_name in ("면허번호", "연락처"):
             idx = out.columns.get_loc(col_name) + 1
             for row in ws.iter_rows(min_row=2, min_col=idx, max_col=idx):

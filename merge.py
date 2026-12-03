@@ -189,9 +189,25 @@ def fill_total_score(df: pd.DataFrame, overwrite: bool = False) -> pd.DataFrame:
     return out
 
 
+def _license_to_number(value: object) -> object:
+    """숫자로만 된 면허번호를 정수로 바꾼다. 15자리 초과는 엑셀 정밀도 한계로 텍스트 유지."""
+    if pd.isna(value):
+        return None
+    text = str(value)
+    if text.isdigit() and len(text) <= 15:
+        return int(text)
+    return text
+
+
 def to_excel_bytes(df: pd.DataFrame, sheet_name: str = "통합") -> bytes:
-    """DataFrame을 .xlsx 바이트로 변환한다. 숫자로 보이는 평점 컬럼은 숫자로 저장."""
+    """DataFrame을 .xlsx 바이트로 변환한다.
+
+    - 면허번호: 숫자로만 된 값은 숫자 서식으로 저장 (문자가 섞인 값은 그대로 텍스트)
+    - 평점 컬럼: 숫자로 보이면 숫자로 저장
+    - 연락처: 앞자리 0 보존을 위해 텍스트 서식
+    """
     out = df.copy()
+    out[KEY_COLUMN] = out[KEY_COLUMN].map(_license_to_number).astype(object)
     for col in [*SCORE_COLUMNS, "총평점"]:
         converted = pd.to_numeric(out[col], errors="coerce")
         # 원래 값이 있는데 숫자로 변환 안 되는 경우(예: '이수')는 원본 유지
@@ -202,12 +218,13 @@ def to_excel_bytes(df: pd.DataFrame, sheet_name: str = "통합") -> bytes:
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         out.to_excel(writer, index=False, sheet_name=sheet_name)
         ws = writer.sheets[sheet_name]
-        # 면허번호·연락처는 텍스트 서식으로 (연락처 앞자리 0 보존, 긴 번호 지수표기 방지)
-        for col_name in ("면허번호", "연락처"):
+        # 면허번호: 숫자 서식 "0" (지수 표기 방지), 연락처: 텍스트 서식
+        for col_name, fmt in ((KEY_COLUMN, "0"), ("연락처", "@")):
             idx = out.columns.get_loc(col_name) + 1
             for row in ws.iter_rows(min_row=2, min_col=idx, max_col=idx):
                 for cell in row:
-                    cell.number_format = "@"
+                    if fmt == "@" or isinstance(cell.value, int):
+                        cell.number_format = fmt
         # 열 너비 대략 맞추기
         for i, col in enumerate(out.columns, start=1):
             values = [str(col), *out[col].dropna().astype(str).head(200).tolist()]

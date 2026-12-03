@@ -125,53 +125,67 @@ def normalize_key(series: pd.Series) -> pd.Series:
     return s.where(~digits, s.str.lstrip("0").replace("", "0"))
 
 
-# 병합 비교용 키도 같은 규칙을 쓴다
-match_key = normalize_key
-
-
 def merge_frames(
-    df1: pd.DataFrame,
-    df2: pd.DataFrame,
+    frames: list[pd.DataFrame],
     mode: str = "key",
     how: str = "outer",
 ) -> pd.DataFrame:
-    """표준 컬럼으로 변환된 두 DataFrame을 통합한다.
+    """표준 컬럼으로 변환된 여러 DataFrame을 통합한다.
 
-    mode="key"   : 면허번호 기준 병합. 같은 사람은 한 행으로 합치고,
-                   값이 둘 다 있으면 파일1 값을 우선한다.
-    mode="concat": 두 파일의 행을 위아래로 이어 붙인다.
-    how          : key 모드에서 "outer"(전체), "left"(파일1 기준),
-                   "inner"(양쪽 모두 있는 사람만)
+    frames       : 업로드 순서대로의 DataFrame 목록 (앞쪽 파일이 우선순위가 높다)
+    mode="key"   : 면허번호 기준 병합. 같은 사람은 한 행으로 합치고, 여러 파일에
+                   값이 있으면 앞쪽 파일의 값을 쓴다. 비어 있는 칸은 뒤쪽 파일 값으로 채운다.
+    mode="concat": 모든 파일의 행을 순서대로 위아래로 이어 붙인다.
+    how          : key 모드에서 포함할 사람
+                   "outer" — 어느 파일에든 있는 사람 전체
+                   "left"  — 첫 번째 파일에 있는 사람만
+                   "inner" — 모든 파일에 있는 사람만
     """
+    frames = [f[TARGET_COLUMNS] for f in frames]
+    if not frames:
+        return pd.DataFrame(columns=TARGET_COLUMNS)
     if mode == "concat":
-        return pd.concat([df1, df2], ignore_index=True)[TARGET_COLUMNS]
+        return pd.concat(frames, ignore_index=True)
 
-    match = "_match_key"
-    a = df1.copy()
-    b = df2.copy()
-    a[KEY_COLUMN] = normalize_key(a[KEY_COLUMN])
-    b[KEY_COLUMN] = normalize_key(b[KEY_COLUMN])
-    a[match] = match_key(a[KEY_COLUMN])
-    b[match] = match_key(b[KEY_COLUMN])
+    keyed, nokey, key_sets = [], [], []
+    for f in frames:
+        f = f.copy()
+        f[KEY_COLUMN] = normalize_key(f[KEY_COLUMN])
+        has_key = f[KEY_COLUMN].notna()
+        # 면허번호가 없는 행은 병합하지 않고 결과 뒤에 그대로 붙인다
+        nokey.append(f[~has_key])
+        # 같은 파일 안에서 면허번호가 중복되면 첫 행만 사용
+        f = f[has_key].drop_duplicates(subset=KEY_COLUMN, keep="first")
+        keyed.append(f)
+        key_sets.append(set(f[KEY_COLUMN]))
 
-    # 면허번호가 없는 행은 병합 대상에서 제외하고 뒤에 그대로 붙인다
-    a_nokey = a[a[match].isna()][TARGET_COLUMNS]
-    b_nokey = b[b[match].isna()][TARGET_COLUMNS]
-    a = a[a[match].notna()].drop_duplicates(subset=match, keep="first")
-    b = b[b[match].notna()].drop_duplicates(subset=match, keep="first")
-
-    merged = a.merge(b, on=match, how=how, suffixes=("_1", "_2"))
-    for col in TARGET_COLUMNS:
-        merged[col] = merged[f"{col}_1"].combine_first(merged[f"{col}_2"])
+    # 앞쪽 파일부터 쌓은 뒤, 면허번호별로 컬럼마다 처음 나오는 값(=우선순위가 높은 값)을 취한다
+    stacked = pd.concat(keyed, ignore_index=True).astype(object)
+    stacked = stacked.where(stacked.notna(), None)
+    merged = stacked.groupby(KEY_COLUMN, sort=False, dropna=True).first().reset_index()
     merged = merged[TARGET_COLUMNS]
 
-    extras = [a_nokey]
-    if how == "outer":
-        extras.append(b_nokey)
-    extras = [e for e in extras if not e.empty]
+    if how == "left":
+        merged = merged[merged[KEY_COLUMN].isin(key_sets[0])]
+        nokey = nokey[:1]
+    elif how == "inner":
+        common = set.intersection(*key_sets)
+        merged = merged[merged[KEY_COLUMN].isin(common)]
+        nokey = []
+
+    extras = [e for e in nokey if not e.empty]
     if extras:
         merged = pd.concat([merged, *extras], ignore_index=True)
     return merged.reset_index(drop=True)
+
+
+def key_overlap(frames: list[pd.DataFrame]) -> int:
+    """두 개 이상의 파일에 등장하는 면허번호 수."""
+    counts: dict[str, int] = {}
+    for f in frames:
+        for k in set(normalize_key(f[KEY_COLUMN]).dropna()):
+            counts[k] = counts.get(k, 0) + 1
+    return sum(1 for c in counts.values() if c >= 2)
 
 
 def fill_total_score(df: pd.DataFrame, overwrite: bool = False) -> pd.DataFrame:
